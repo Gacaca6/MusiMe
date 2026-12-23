@@ -57,7 +57,19 @@ export function dedupeSearchSongs(list) {
   });
 }
 
-export function createSearchClient({ mirrors, preferred, remember, fetcher = fetch, timeout = 4500, cacheLimit = 32, ttl = 120000 }) {
+// Duplicate profiles are common ("Omah lay" / "Omah Lay."). Pick the one the song
+// results actually credit; the spelling closest to the query breaks a tie.
+export function pickExactArtist(artists, list, query) {
+  const q = normalizeSearch(query), typed = String(query ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  const credits = (id) => list.filter((s) => s.artistIds?.includes(id)).length;
+  return artists.filter((a) => normalizeSearch(a.name) === q)
+    .map((artist, index) => ({ artist, index, credits: credits(artist.id), same: artist.name.toLowerCase() === typed ? 1 : 0 }))
+    .sort((a, b) => b.credits - a.credits || b.same - a.same || a.index - b.index)[0]?.artist || null;
+}
+
+// mirrors[0] holds the full catalogue; the others are region-limited. Answers from
+// a backup are marked `limited`, and cacheLimited: false lets a retry reach mirrors[0].
+export function createSearchClient({ mirrors, preferred, remember, fetcher = fetch, timeout = 4500, primaryTimeout = timeout, cacheLimited = true, cacheLimit = 32, ttl = 120000 }) {
   const cache = new Map();
   return async function get(path, { signal, field = "results" } = {}) {
     if (signal?.aborted) throw new DOMException("Search cancelled", "AbortError");
@@ -74,7 +86,7 @@ export function createSearchClient({ mirrors, preferred, remember, fetcher = fet
       const controller = new AbortController();
       const abort = () => controller.abort();
       signal?.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(abort, timeout);
+      const timer = setTimeout(abort, mirror === mirrors[0] ? primaryTimeout : timeout);
       try {
         const response = await fetcher(`${mirror}${path}`, { signal: controller.signal });
         if (!response.ok) throw new Error(`Search unavailable (${response.status})`);
@@ -82,9 +94,10 @@ export function createSearchClient({ mirrors, preferred, remember, fetcher = fet
         if (payload?.success === false || !Array.isArray(payload?.data?.[field])) throw new Error("Invalid search response");
         if (signal?.aborted) throw new DOMException("Search cancelled", "AbortError");
         // Limit hostile/malformed payloads before ranking or rendering them.
-        const value = { ...payload.data, [field]: payload.data[field].slice(0, 100) };
+        const limited = mirror !== mirrors[0];
+        const value = { ...payload.data, [field]: payload.data[field].slice(0, 100), limited };
         remember(mirror);
-        cache.set(key, { time: Date.now(), value });
+        if (!limited || cacheLimited) cache.set(key, { time: Date.now(), value });
         while (cache.size > cacheLimit) cache.delete(cache.keys().next().value);
         return value;
       } catch (error) {

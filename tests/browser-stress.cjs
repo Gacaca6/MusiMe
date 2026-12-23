@@ -8,7 +8,7 @@ const pw = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const output = path.resolve(process.env.TEST_OUTPUT_DIR || path.join(root, 'test-results'));
 fs.mkdirSync(output, { recursive: true });
-const build = '2026.11.12.3';
+const build = '2026.12.23.1';
 const results = [];
 const browserResourceDiagnostics = [];
 let activeScenario = "";
@@ -626,6 +626,47 @@ async function runFrontend() {
       await page.locator('#search-mode [data-mode="artists"]').click(); await searchSettled(page);
       assert.equal(await page.locator('.result-item').count(), 0);
       assert.equal(await page.locator('.search-artist').count(), 2);
+      await noErrors(errors);
+    } finally { await context.close(); }
+  });
+  await check('search: duplicate profiles, same-name titles and repeated pages still reach the full artist catalog', async () => {
+    const { context, page, errors } = await contextPage(process.env.TEST_BROWSER === 'webkit' ? { serviceWorkers: 'block' } : {});
+    try {
+      await searchMock(context, (url) => {
+        if (url.pathname.endsWith('/search/artists')) return { json: { data: { results: [{ id: 'copy', name: 'Omah Lay.' }, { id: 'real', name: 'Omah lay' }] } } };
+        if (url.pathname.endsWith('/search/songs')) return { json: { data: { total: 2, results: [searchSong('hit', 'Godly', 'Omah lay', 'real', { playCount: 10 }), searchSong('rival', 'Omah Lay', 'Nobody', 'nobody', { playCount: 5 })] } } };
+        if (url.pathname.endsWith('/artists/real/songs')) {
+          // Pages 4-6 repeat page 0, as JioSaavn does; new songs continue on page 7.
+          const p = Number(url.searchParams.get('page')), n = p >= 4 && p <= 6 ? 0 : p;
+          return { json: { data: { total: 80, songs: Array.from({ length: 10 }, (_, i) => searchSong(`real-${n}-${i}`, `Track ${n}-${i}`, 'Omah lay', 'real', { playCount: 100 })) } } };
+        }
+      });
+      await page.addInitScript(() => localStorage.setItem('musime-saavn-mirror', 'https://saavn-api.nandanvarma.com/api'));
+      const hosts = []; page.on('request', (r) => { if (r.url().includes('/api/')) hosts.push(new URL(r.url()).hostname); });
+      await seed(page, []); await submitSearch(page, 'omah lay'); await searchSettled(page);
+      assert.equal(await page.locator('.result-item').count(), 42);
+      assert.deepEqual([...new Set(hosts)], ['jiosavan-api2.vercel.app']); // a saved limited mirror is ignored
+      await page.locator('.load-more-btn').click(); await searchSettled(page);
+      assert.equal(await page.locator('.result-item').count(), 52);
+      assert.equal(await page.locator('.load-more-btn').count(), 0);
+      await noErrors(errors);
+    } finally { await context.close(); }
+  });
+  await check('search: limited backup catalog is announced and retry returns to the full one', async () => {
+    const { context, page, errors } = await contextPage(process.env.TEST_BROWSER === 'webkit' ? { serviceWorkers: 'block' } : {}); let down = true;
+    try {
+      await searchMock(context, (url) => {
+        const full = url.hostname === 'jiosavan-api2.vercel.app';
+        if (full && down) return { status: 503 };
+        if (url.pathname.endsWith('/search/artists')) return { json: { data: { results: [] } } };
+        if (url.pathname.endsWith('/search/songs')) return { json: { data: { results: Array.from({ length: full ? 5 : 1 }, (_, i) => searchSong(`s${i}`, `Last Last ${i}`)) } } };
+      });
+      await seed(page, []); await submitSearch(page, 'Last Last'); await searchSettled(page);
+      assert.equal(await page.locator('.result-item').count(), 1);
+      assert.match(await page.locator('#search-results').textContent(), /some songs may be missing/);
+      down = false; await page.locator('.search-retry').click(); await searchSettled(page);
+      assert.equal(await page.locator('.result-item').count(), 5);
+      assert.doesNotMatch(await page.locator('#search-results').textContent(), /may be missing/);
       await noErrors(errors);
     } finally { await context.close(); }
   });

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 const source = await readFile(new URL('../search-engine.js', import.meta.url), 'utf8');
-const { normalizeSearch, searchMatch, rankSearchSongs, rankSearchArtists, dedupeSearchSongs, createSearchClient } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const { normalizeSearch, searchMatch, rankSearchSongs, rankSearchArtists, dedupeSearchSongs, pickExactArtist, createSearchClient } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const song = (id, title, artist, extra = {}) => ({ id, saavnId: id, title, artist, duration: 200, ...extra });
 const response = (results, extra = {}) => ({ ok: true, json: async () => ({ success: true, data: { results, ...extra } }) });
 
@@ -81,4 +81,23 @@ test('cancelling a query stops fallback requests and rejects pre-aborted request
   controller.abort(); await assert.rejects(pending, { name: 'AbortError' });
   await assert.rejects(get('/slow', { signal: controller.signal }), { name: 'AbortError' });
   assert.equal(calls, 1);
+});
+test('backup mirrors are region-limited: answers are marked, not cached, and the next try starts at the full mirror', async () => {
+  let down = true; const asked = [];
+  const get = createSearchClient({ mirrors: ['full', 'limited'], preferred: () => 'full', remember() {}, cacheLimited: false, fetcher: async (url) => {
+    asked.push(url.split('/')[0]);
+    if (url.startsWith('full')) { if (down) throw new Error('cold start'); return response([{ id: '1' }, { id: '2' }]); }
+    return response([{ id: '1' }]);
+  } });
+  const first = await get('/q'); assert.equal(first.limited, true); assert.equal(first.results.length, 1);
+  down = false;
+  const second = await get('/q'); assert.equal(second.limited, false); assert.equal(second.results.length, 2);
+  await get('/q'); assert.deepEqual(asked, ['full', 'limited', 'full']);
+});
+test('duplicate artist profiles resolve to the one the songs credit', () => {
+  const songs = [song('a', 'Godly', 'Omah lay', { artistIds: ['real'] })];
+  const copies = [{ id: 'copy', name: 'Omah Lay.' }, { id: 'real', name: 'Omah lay' }, { id: 'other', name: 'Omah Layy' }];
+  assert.equal(pickExactArtist(copies, songs, 'omah lay').id, 'real');
+  assert.equal(pickExactArtist([{ id: 'x', name: "asake'" }, { id: 'y', name: 'Asake' }], [], 'asake').id, 'y');
+  assert.equal(pickExactArtist(copies, songs, 'godly'), null);
 });

@@ -1,7 +1,7 @@
-import { normalizeSearch, searchMatch, rankSearchSongs, rankSearchArtists, dedupeSearchSongs, createSearchClient } from "./search-engine.js?v=2026.11.12.3";
-import { readLocalTags, isLocalAudio, localAudioBlob, localCover } from "./local-import.js?v=2026.11.12.3";
-import { userLyrics, lyricStamp } from "./lyrics-tools.js?v=2026.11.12.3";
-const APP_VERSION = "2026.11.12.3";
+import { normalizeSearch, searchMatch, rankSearchSongs, rankSearchArtists, dedupeSearchSongs, pickExactArtist, createSearchClient } from "./search-engine.js?v=2026.12.23.1";
+import { readLocalTags, isLocalAudio, localAudioBlob, localCover } from "./local-import.js?v=2026.12.23.1";
+import { userLyrics, lyricStamp } from "./lyrics-tools.js?v=2026.12.23.1";
+const APP_VERSION = "2026.12.23.1";
 const DB_NAME = "musime-db";
 const STORE_NAME = "songs";
 const SONGS_KEY = "musime-songs-meta";
@@ -33,26 +33,23 @@ const SYNC_LAST_UPDATED_KEY = "musime-sync-updatedAt";
 const SYNC_REFRESH_KEY = "musime-sync-refresh";
 const SYNC_UID_KEY = "musime-sync-uid";
 
-// Multiple JioSaavn API mirrors. We try each in order on failure.
-// All expose the same /search/songs?query=... endpoint shape.
-// Health-checked 2026-07: jiosavan-api2 + nandanvarma verified live (320kbps,
-// CORS *); jio-saavn-nu and codyandrew were returning 404 and were removed.
+// Multiple JioSaavn API mirrors, same endpoint shape. ORDER MATTERS: JioSaavn
+// filters its catalogue by the SERVER's country, and only the first mirror sees
+// the full one. Measured 2026-12-23 (songs found, first vs second mirror):
+// Omah Lay 236 vs 3, Burna Boy 669 vs 1, Drake 1767 vs 1. So searches always
+// start at the first mirror, and a backup is never remembered for searching.
+// (saavn.dev is gone; saavn.sumit.co replaced it, also region-limited.)
 const SAAVN_MIRRORS = [
   "https://jiosavan-api2.vercel.app/api",
   "https://saavn-api.nandanvarma.com/api",
-  "https://saavn.dev/api",
+  "https://saavn.sumit.co/api",
 ];
-// Cache the last working mirror (persisted so app restarts hit it first)
-const SAAVN_MIRROR_KEY = "musime-saavn-mirror";
+// Last working mirror for lookups BY ID (albums, lyrics, re-downloads), which are
+// not region-limited. This session only: older versions saved it, which left phones
+// stuck on a limited catalogue after one slow search, so drop that saved value.
 let saavnPreferredMirror = SAAVN_MIRRORS[0];
-try {
-  const savedMirror = localStorage.getItem(SAAVN_MIRROR_KEY);
-  if (savedMirror && SAAVN_MIRRORS.includes(savedMirror)) saavnPreferredMirror = savedMirror;
-} catch {}
-function rememberMirror(m) {
-  saavnPreferredMirror = m;
-  try { localStorage.setItem(SAAVN_MIRROR_KEY, m); } catch {}
-}
+try { localStorage.removeItem("musime-saavn-mirror"); } catch {}
+function rememberMirror(m) { saavnPreferredMirror = m; }
 
 let songs = [];
 let playlists = [];
@@ -1144,7 +1141,12 @@ function parseSaavnItem(item, extra = {}) {
 function parseSearchSongs(items) {
   return (Array.isArray(items) ? items : []).slice(0, 100).map((item) => parseSaavnItem(item)).filter((s) => s.saavnId && s.url);
 }
-const searchApi = createSearchClient({ mirrors: SAAVN_MIRRORS, preferred: () => saavnPreferredMirror, remember: rememberMirror });
+const searchClient = createSearchClient({ mirrors: SAAVN_MIRRORS, preferred: () => SAAVN_MIRRORS[0], remember() {}, primaryTimeout: 8000, cacheLimited: false });
+async function searchApi(path, options = {}) {
+  const data = await searchClient(path, options);
+  if (data.limited && options.signal && options.signal === searchState.controller?.signal) searchState.limited = true;
+  return data;
+}
 async function songSearchPage(query, page = 0, signal) {
   const data = await searchApi(`/search/songs?query=${encodeURIComponent(query)}&limit=30&page=${page}`, { signal });
   return { songs: parseSearchSongs(data.results), count: data.results.length, total: Math.max(0, Number(data.total) || 0) };
@@ -1165,9 +1167,38 @@ async function artistSongPage(artist, page, signal) {
   const tracks = parseSearchSongs(data.songs).filter((s) => s.artistIds.includes(artist.id));
   return { songs: tracks, count: data.songs.length, total: Math.max(0, Number(data.total) || 0) };
 }
+// The catalogue only comes 10 songs at a time (about 4 KB each), so fetch a few
+// pages per tap. Keeps the pages before a failure; throws only if none loaded.
+const ARTIST_PAGES_PER_LOAD = 3;
+async function artistSongPages(artist, page, remaining, signal) {
+  const n = Math.max(1, Math.min(ARTIST_PAGES_PER_LOAD, Math.ceil(remaining / 10)));
+  const settled = await Promise.allSettled(Array.from({ length: n }, (_, i) => artistSongPage(artist, page + i, signal)));
+  const failed = settled.findIndex((r) => r.status === "rejected");
+  if (failed === 0) throw settled[0].reason;
+  const pages = (failed < 0 ? settled : settled.slice(0, failed)).map((r) => r.value);
+  return { songs: pages.flatMap((p) => p.songs), count: pages.reduce((t, p) => t + p.count, 0), total: pages[0].total, lastPage: page + pages.length - 1, ended: pages.some((p) => !p.count) };
+}
+function catalogHasMore(catalog) { return !catalog.ended && catalog.count > 0 && catalog.count < catalog.total; }
+// Show an artist's first songs at once, then fill in the next pages.
+async function loadArtistCatalog(state, artist, first) {
+  const catalog = state.catalog = { artist, page: 0, count: first.count, total: first.total, ended: !first.count };
+  mergeSearchSongs(state, first.songs);
+  state.more = catalogHasMore(catalog) || !!state.songsMore;
+  if (first.count < 10 || !catalogHasMore(catalog)) return;
+  renderRemoteResults();
+  try {
+    const batch = await artistSongPages(artist, 1, catalog.total - catalog.count, state.controller.signal);
+    if (!currentSearch(state)) return;
+    mergeSearchSongs(state, batch.songs);
+    catalog.page = batch.lastPage; catalog.count += batch.count; catalog.ended = batch.ended;
+    state.more = catalogHasMore(catalog) || !!state.songsMore;
+  } catch {} // the first page is showing; Load more retries from here
+}
 
 /* ══════════════ SEARCH ══════════════ */
 const MAX_SEARCH_RESULTS = 120;
+const MAX_ARTIST_RESULTS = 300; // an artist's own catalogue may go deeper
+function searchLimit(state) { return state.catalog ? MAX_ARTIST_RESULTS : MAX_SEARCH_RESULTS; }
 let searchState = { query: "", page: 0, more: false, loading: false, artists: [], artist: null, error: "", notice: "" };
 function dedupeResults(list) { return dedupeSearchSongs(list); }
 function beginSearch(query, artist = null) {
@@ -1182,7 +1213,7 @@ function beginSearch(query, artist = null) {
 }
 function currentSearch(state) { return searchState === state; }
 function mergeSearchSongs(state, list) {
-  remoteResults = rankSearchSongs(dedupeResults([...remoteResults, ...list]), state.query, state.catalog?.artist.id || state.artist?.id).slice(0, MAX_SEARCH_RESULTS);
+  remoteResults = rankSearchSongs(dedupeResults([...remoteResults, ...list]), state.query, state.catalog?.artist.id || state.artist?.id).slice(0, searchLimit(state));
   remoteResults.forEach((r) => { r.query = state.query; });
 }
 async function searchRemoteSongs(state) {
@@ -1190,9 +1221,7 @@ async function searchRemoteSongs(state) {
   if (state.artist) {
     const batch = await artistSongPage(state.artist, 0, signal);
     if (!currentSearch(state)) return;
-    state.catalog = { artist: state.artist, page: 0, count: batch.count, total: batch.total };
-    mergeSearchSongs(state, batch.songs);
-    state.more = batch.count > 0 && batch.count < batch.total;
+    await loadArtistCatalog(state, state.artist, batch);
     return;
   }
   let songsOk = false, artistsOk = false, firstBatch;
@@ -1211,20 +1240,28 @@ async function searchRemoteSongs(state) {
   if (!currentSearch(state)) return;
   if (!songsOk && !artistsOk) throw new Error("Search unavailable");
   if (!songsOk || !artistsOk) state.notice = "Some results could not be loaded. Try again for more matches.";
-  const exact = state.artists.filter((a) => normalizeSearch(a.name) === normalizeSearch(state.query));
+  const exact = pickExactArtist(state.artists, remoteResults, state.query);
   const crowdedTitle = firstBatch?.count >= 30 && remoteResults.filter((r) => normalizeSearch(r.title) === normalizeSearch(state.query)).length >= 8;
-  const titleAmbiguity = exact.length === 1 && remoteResults.some((r) => normalizeSearch(r.title) === normalizeSearch(state.query) && !r.artistIds.includes(exact[0].id));
-  if (exact.length === 1 && !titleAmbiguity && !signal.aborted) {
+  // Little-played songs are often titled after a star ("Davido", "Asake"). The name
+  // means the artist unless another singer's song with that title is well known
+  // ("Hello"). Catalogue songs carry no play counts, so compare with a fixed bar.
+  const rivals = exact ? remoteResults.filter((r) => normalizeSearch(r.title) === normalizeSearch(state.query) && !r.artistIds.includes(exact.id)) : [];
+  let artistShown = false;
+  if (exact && !signal.aborted && rivals.every((r) => r.playCount < 10000)) {
+    artistShown = !rivals.length;
     try {
-      const batch = await artistSongPage(exact[0], 0, signal);
+      const batch = await artistSongPage(exact, 0, signal);
       if (!currentSearch(state)) return;
-      if (batch.songs.length) {
-        state.catalog = { artist: exact[0], page: 0, count: batch.count, total: batch.total };
-        mergeSearchSongs(state, batch.songs);
-        state.more = batch.count > 0 && batch.count < batch.total;
+      if (batch.songs.length && (!rivals.length || batch.total >= 20)) {
+        artistShown = true;
+        state.songsMore = state.more; // plain matches continue after the catalogue ends
+        await loadArtistCatalog(state, exact, batch);
+        if (!currentSearch(state)) return;
       }
-    } catch { if (currentSearch(state)) state.notice = "Artist songs could not all be loaded. You can retry or preview the song matches below."; }
-  } else if (!signal.aborted && songsOk && (crowdedTitle || !remoteResults.some((r) => searchMatch(state.query, r.title) >= 750))) {
+    } catch { if (currentSearch(state) && artistShown) state.notice = "Artist songs could not all be loaded. You can retry or preview the song matches below."; }
+    if (!currentSearch(state)) return;
+  }
+  if (!artistShown && !signal.aborted && songsOk && (crowdedTitle || !remoteResults.some((r) => searchMatch(state.query, r.title) >= 750))) {
     // One bounded expansion for weak matches or a crowded, ambiguous title.
     const cleaned = normalizeSearch(state.query);
     const cleanRetry = cleaned && cleaned !== state.query.toLowerCase();
@@ -1252,16 +1289,20 @@ async function loadMoreResults() {
   stopPreview(); state.loading = true; state.notice = "";
   renderRemoteResults();
   try {
-    const catalog = state.catalog;
-    const page = (catalog?.page ?? state.page) + 1;
-    const batch = catalog ? await artistSongPage(catalog.artist, page, state.controller.signal) : await songSearchPage(state.remoteQuery, page, state.controller.signal);
-    if (!currentSearch(state)) return;
     const before = remoteResults.length;
-    mergeSearchSongs(state, batch.songs);
-    if (catalog) { catalog.page = page; catalog.count += batch.count; }
-    else state.page = page;
-    state.more = remoteResults.length > before && remoteResults.length < MAX_SEARCH_RESULTS && batch.count > 0 &&
-      (catalog ? catalog.count < batch.total : batch.count >= 30 && (!batch.total || batch.total > (page + 1) * 30));
+    // JioSaavn repeats songs across pages, so a page may add nothing new even
+    // though later ones do. Look a little further before giving up.
+    for (let round = 0; round < 3; round++) {
+      const catalog = state.catalog && catalogHasMore(state.catalog) ? state.catalog : null;
+      const page = (catalog?.page ?? state.page) + 1;
+      const batch = catalog ? await artistSongPages(catalog.artist, page, catalog.total - catalog.count, state.controller.signal) : await songSearchPage(state.remoteQuery, page, state.controller.signal);
+      if (!currentSearch(state)) return;
+      mergeSearchSongs(state, batch.songs);
+      if (catalog) { catalog.page = batch.lastPage; catalog.count += batch.count; catalog.ended = batch.ended; }
+      else { state.page = page; state.songsMore = batch.count >= 30 && (!batch.total || batch.total > (page + 1) * 30); }
+      state.more = remoteResults.length < searchLimit(state) && (!!state.songsMore || (!!catalog && catalogHasMore(catalog)));
+      if (remoteResults.length > before || !state.more) break;
+    }
   } catch { if (currentSearch(state)) state.notice = "Could not load more songs. Your results are still here; tap Load more to retry."; }
   finally { if (currentSearch(state)) { state.loading = false; renderRemoteResults(); } }
 }
@@ -1504,11 +1545,11 @@ function renderRemoteResults() {
     const retry = document.createElement("button"); retry.type = "button"; retry.className = "pill-btn search-retry"; retry.textContent = "Try again";
     retry.addEventListener("click", () => runSearch(state.query, state.artist)); box.append(retry);
   }
-  if (state.more && !state.loading && remoteResults.length < MAX_SEARCH_RESULTS) {
+  if (state.more && !state.loading && remoteResults.length < searchLimit(state)) {
     const more = document.createElement("button"); more.type = "button"; more.className = "pill-btn wide load-more-btn";
     more.textContent = state.mode === "albums" ? "Load more albums" : "Load more results"; more.addEventListener("click", () => loadMoreResults()); box.append(more);
   }
-  if (remoteResults.length >= MAX_SEARCH_RESULTS) box.append(searchMessage("Showing the closest 120 matches. Add a word or choose an artist to narrow your search."));
+  if (remoteResults.length >= searchLimit(state)) box.append(searchMessage(`Showing the closest ${searchLimit(state)} matches. Add a word or choose an artist to narrow your search.`));
 }
 
 /* ══════════════ LIBRARY ══════════════ */
@@ -3753,6 +3794,7 @@ async function runSearch(query, artist = null) {
     clearTimeout(state.timer);
     if (currentSearch(state)) {
       state.loading = false;
+      if (state.limited && !state.notice && !state.error) state.notice = "The main music catalogue is slow right now, so some songs may be missing. Try again in a moment.";
       if (state.timedOut && (remoteResults.length || state.artists.length || remoteAlbums.length)) state.notice = "Showing available results. Try again to search further.";
       renderRemoteResults();
     }
@@ -4271,7 +4313,8 @@ nodes.importListForm.addEventListener("submit", async (e) => {
     for (let i = 0; i < lines.length; i++) {
       status.textContent = `Finding ${i + 1}/${lines.length}: ${lines[i]}`;
       let results = [];
-      try { results = await fetchJioSaavnCandidates(lines[i].replace(/\s[-–—]\s/g, " "), 1); } catch {}
+      const wanted = lines[i].replace(/\s[-–—]\s/g, " ");
+      try { results = rankSearchSongs(await fetchJioSaavnCandidates(wanted), wanted); } catch {}
       const best = results[0];
       if (!best) { missing.push(lines[i]); continue; }
       const have = songs.find((s) => (best.saavnId && s.saavnId === best.saavnId) ||
