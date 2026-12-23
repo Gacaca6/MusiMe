@@ -235,6 +235,7 @@ async function runFrontend() {
     const { context, page, errors } = await contextPage();
     try {
       await seed(page, library(1)); await clickMode(page, 'songs'); await page.locator('.song-main').click();
+      await page.waitForFunction(() => document.getElementById('audio').getAttribute('src')); // loads after the tap
       const source = await page.locator('#audio').getAttribute('src');
       await page.locator('#songs button[aria-label^="Options for"]').click(); await page.getByRole('button', { name: 'Change cover', exact: true }).click();
       await page.locator('.song-cover-editor').evaluate((el) => Promise.all(el.getAnimations().map((animation) => animation.finished)));
