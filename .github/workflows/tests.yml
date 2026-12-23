@@ -1,0 +1,50 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: node --test tests/*.test.mjs
+      - name: Changed app files need a new version, or installed phones never get them
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          git cat-file -e "$BEFORE" 2>/dev/null || exit 0
+          changed=$(git diff --name-only "$BEFORE" HEAD -- index.html app.js styles.css sw.js search-engine.js local-import.js lyrics-tools.js video-import-worker.js vendor icons manifest.webmanifest)
+          [ -z "$changed" ] && exit 0
+          old=$(git show "$BEFORE:sw.js" | grep -m1 'APP_VERSION =')
+          new=$(grep -m1 'APP_VERSION =' sw.js)
+          if [ "$old" = "$new" ]; then echo "::error::App files changed without a new APP_VERSION: $changed"; exit 1; fi
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: editing, match: '^(custom|video|previous)' }
+          - { name: finding, match: '^(album artist|search:|device import|real import|250-track)' }
+          - { name: everything else, match: '^(?!custom|video|previous|album artist|search:|device import|real import|250-track)' }
+    name: browser (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 } # the upgrade test installs an older release from history
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright@1.64.1
+        env: { PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
+      - run: PLAYWRIGHT_MODULE="$RUNNER_TEMP/pw/node_modules/playwright" node tests/browser-stress.cjs
+        env:
+          TEST_CHANNEL: chrome
+          TEST_MATCH: ${{ matrix.match }}
